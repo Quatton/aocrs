@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/lib", "crates/2023"]
-default-members = ["crates/2023"]
+members = ["crates/lib", "crates/2023", "crates/2026"]
+default-members = ["crates/2026"]
 resolver = "3"
 
 [workspace.dependencies]
