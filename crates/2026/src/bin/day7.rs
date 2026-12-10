@@ -1,22 +1,14 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    str::FromStr,
-};
-
-use crate::Expression::SameDistanceFrom;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
-enum Expression {
+enum Expression<'a> {
     At([i32; 2]),
-    From([i32; 2], String),
-    Between(String, String),
-    SameDistanceFrom(String, String),
+    From([i32; 2], &'a str),
+    Between(&'a str, &'a str),
 }
 
-impl FromStr for Expression {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl<'a> Expression<'a> {
+    fn from_string(s: &'a str) -> Self {
         // do some heuristic greedy parsing.
 
         if s.contains("at") {
@@ -25,7 +17,7 @@ impl FromStr for Expression {
                 .split(',')
                 .map(|x| x.trim().parse().unwrap())
                 .collect();
-            return Ok(Expression::At([coords[0], coords[1]]));
+            return Expression::At([coords[0], coords[1]]);
         }
 
         if s.contains("from") {
@@ -40,396 +32,177 @@ impl FromStr for Expression {
                 })
                 .collect();
 
-            return Ok(Expression::From(
-                [coords[0], coords[1]],
-                parts[1].trim().to_string(),
-            ));
+            return Expression::From([coords[0], coords[1]], parts[1].trim());
         }
 
         if s.contains("between") {
             let parts: Vec<&str> = s.trim_prefix("between").split("and").collect();
 
-            return Ok(Expression::Between(
-                parts[0].trim().to_string(),
-                parts[1].trim().to_string(),
-            ));
+            return Expression::Between(parts[0].trim(), parts[1].trim());
         }
-        Err(())
+
+        panic!("cannot parse {}", s);
     }
 }
 
-struct AliasStore {
-    id: HashMap<String, String>,
-    sets: HashMap<String, HashSet<String>>,
-}
-
-impl AliasStore {
-    fn new() -> Self {
-        Self {
-            id: HashMap::new(),
-            sets: HashMap::new(),
-        }
-    }
-
-    fn add(&mut self, a: String, b: String) -> bool {
-        // case 1: both don't exist in the store
-        if !self.id.contains_key(&a) && !self.id.contains_key(&b) {
-            // make "b" the alias of "a"
-            let id = a.clone();
-            self.id.insert(a.clone(), id.clone());
-            self.id.insert(b.clone(), id.clone());
-            self.sets.insert(id, HashSet::from([a.clone(), b.clone()]));
-
-        // case 2: one exists, add the other
-        } else if self.id.contains_key(&a) && !self.id.contains_key(&b) {
-            let id = self.id[&a].clone();
-            let set = self.sets.get_mut(&id).unwrap();
-
-            self.id.insert(b.clone(), id);
-            set.insert(b.clone());
-        } else if self.id.contains_key(&b) && !self.id.contains_key(&a) {
-            let id = self.id.get(&b).unwrap().clone();
-            let set = self.sets.get_mut(&id).unwrap();
-            self.id.insert(a.clone(), id);
-            set.insert(a.clone());
-        } else {
-            // both exist, merge
-            let i = self.id.get(&a).unwrap().clone();
-            let j = self.id.get(&b).unwrap().clone();
-
-            if i == j {
-                return false;
-            }
-
-            let set_a = self.sets.remove(&i).unwrap();
-            let set_b = self.sets.get_mut(&j).unwrap();
-
-            for x in &set_a {
-                self.id.insert(x.clone(), j.clone());
-            }
-
-            set_b.extend(set_a);
-        }
-
-        true
-    }
-
-    fn is_alias(&self, a: &str, b: &str) -> bool {
-        a == b
-            || matches!(
-                (self.id.get(a), self.id.get(b)),
-                (Some(a_id), Some(b_id)) if a_id == b_id
-            )
-    }
-
-    fn alias_or_self<'a>(&'a self, a: &'a str) -> &'a str {
-        self.id.get(a).map(|s| s.as_str()).unwrap_or(a)
-    }
-}
-
-fn parse_declaration(input: &str) -> (String, Expression) {
+fn parse_declaration(input: &str) -> (&str, Expression<'_>) {
     let (name, expr) = input.split_once(" is ").unwrap();
 
-    (name.to_string(), expr.parse().unwrap())
+    (name, Expression::from_string(expr))
 }
 
-struct Environment {
-    decls: HashMap<String, Expression>,
-    alias_store: AliasStore,
-    cached_res: HashMap<String, [i32; 2]>,
+fn create_matrix<'a>(
+    decls: &'a Vec<(&'a str, Expression<'a>)>,
+) -> Vec<(HashMap<&'a str, i32>, [i32; 2])> {
+    let mut mat = Vec::new();
+    for (name, expr) in decls {
+        let mut coeff = HashMap::new();
+
+        match expr {
+            Expression::At(rhs) => {
+                coeff.insert(*name, 1);
+                mat.push((coeff, *rhs));
+            }
+            Expression::From(v, s) => {
+                coeff.insert(*s, -1);
+                coeff.insert(*name, 1);
+                mat.push((coeff, *v));
+            }
+            Expression::Between(s1, s2) => {
+                coeff.insert(*s1, -1);
+                coeff.insert(*s2, -1);
+                coeff.insert(*name, 2);
+                mat.push((coeff, [0, 0]));
+            }
+        }
+    }
+
+    mat
 }
 
-impl Environment {
-    fn new() -> Self {
-        Self {
-            decls: HashMap::new(),
-            alias_store: AliasStore::new(),
-            cached_res: HashMap::new(),
+fn gcd(mut a: i32, mut b: i32) -> i32 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+fn solve(mut mat: Vec<(HashMap<&str, i32>, [i32; 2])>) -> HashMap<&str, [i32; 2]> {
+    let mut solved = HashMap::new();
+
+    loop {
+        let mut to_remove = Vec::new();
+
+        for (coeffs, rhs) in &mat {
+            if coeffs.len() == 1 {
+                let (name, coeff) = coeffs.iter().next().unwrap();
+                let sol = [rhs[0] / *coeff, rhs[1] / *coeff];
+
+                to_remove.push((*name, sol));
+            }
+        }
+
+        if to_remove.is_empty() {
+            break;
+        }
+
+        for (name, [x, y]) in to_remove {
+            solved.insert(name, [x, y]);
+
+            for (coeff2, rhs2) in &mut mat {
+                if let Some(val) = coeff2.remove(&name) {
+                    rhs2[0] -= val * x;
+                    rhs2[1] -= val * y;
+                }
+            }
         }
     }
 
-    fn evaluate(&mut self, name: &str) -> Option<[i32; 2]> {
-        self.evaluate_inner(name, &mut HashSet::new())
+    // remove solved rows from mat
+    mat.retain(|(c, _)| !c.is_empty());
+
+    let mut pivots = Vec::new();
+
+    while !mat.is_empty() {
+        let best_idx = mat
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (c, _))| {
+                let min_c = c.values().map(|v| v.abs()).min().unwrap_or(i32::MAX);
+                (c.len(), min_c)
+            })
+            .unwrap()
+            .0;
+
+        let (p_coeffs, p_rhs) = mat.swap_remove(best_idx);
+        let (&pivot_name, &p_coeff) = p_coeffs.iter().min_by_key(|(_, v)| v.abs()).unwrap();
+
+        for (u_coeffs, u_rhs) in &mut mat {
+            if let Some(&mult) = u_coeffs.get(pivot_name) {
+                let g = gcd(p_coeff, mult);
+                let scale_u = p_coeff / g;
+                let scale_p = mult / g;
+                let mut new_coeffs = HashMap::new();
+
+                for &col in p_coeffs.keys().chain(u_coeffs.keys()) {
+                    if col == pivot_name {
+                        continue;
+                    }
+
+                    let v = scale_u * u_coeffs.get(col).unwrap_or(&0)
+                        - scale_p * p_coeffs.get(col).unwrap_or(&0);
+
+                    if v != 0 {
+                        new_coeffs.insert(col, v);
+                    }
+                }
+
+                let mut nx = u_rhs[0] * scale_u - p_rhs[0] * scale_p;
+                let mut ny = u_rhs[1] * scale_u - p_rhs[1] * scale_p;
+
+                let row_g = new_coeffs.values().fold(gcd(nx, ny), |acc, &v| gcd(acc, v));
+
+                if row_g > 1 {
+                    for v in new_coeffs.values_mut() {
+                        *v /= row_g;
+                    }
+                    nx /= row_g;
+                    ny /= row_g;
+                }
+
+                *u_coeffs = new_coeffs;
+                u_rhs[0] = nx;
+                u_rhs[1] = ny;
+            }
+        }
+
+        pivots.push((pivot_name, p_coeffs, p_rhs));
+        mat.retain(|(c, _)| !c.is_empty());
     }
 
-    fn evaluate_inner(&mut self, name: &str, evaluating: &mut HashSet<String>) -> Option<[i32; 2]> {
-        let alias = self.alias_store.alias_or_self(name).to_owned();
+    for (pivot_name, coeffs, p_rhs) in pivots.into_iter().rev() {
+        let p_coeff = coeffs[&pivot_name];
+        let mut rem_x = p_rhs[0];
+        let mut rem_y = p_rhs[1];
 
-        if let Some(coords) = self.cached_res.get(&alias) {
-            return Some(*coords);
-        }
-        if !evaluating.insert(alias.clone()) {
-            return None;
-        }
-
-        let Some(expression) = self.decls.get(&alias).cloned() else {
-            evaluating.remove(&alias);
-            return None;
-        };
-
-        let coords = match expression {
-            Expression::At(coords) => Some(coords),
-            Expression::From(offset, dependency) => self
-                .evaluate_inner(&dependency, evaluating)
-                .map(|coords| [coords[0] + offset[0], coords[1] + offset[1]]),
-
-            Expression::Between(a, b) => {
-                match (
-                    self.evaluate_inner(&a, evaluating),
-                    self.evaluate_inner(&b, evaluating),
-                ) {
-                    (Some(a), Some(b)) => Some([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]),
-                    _ => None,
-                }
+        for (col, &val) in &coeffs {
+            if *col == pivot_name {
+                continue;
             }
-            Expression::SameDistanceFrom(a, b) => {
-                match (
-                    self.evaluate_inner(&a, evaluating),
-                    self.evaluate_inner(&b, evaluating),
-                ) {
-                    (Some(a), Some(b)) => Some([2 * b[0] - a[0], 2 * b[1] - a[1]]),
-                    _ => None,
-                }
-            }
-        };
-
-        if let Some(coords) = coords {
-            self.cached_res.insert(alias.clone(), coords);
-            evaluating.remove(&alias);
-            return Some(coords);
+            // If `col` was never solved or pivoted, it's a free variable -> default to [0, 0]
+            let [vx, vy] = *solved.entry(*col).or_insert([0, 0]);
+            rem_x -= val * vx;
+            rem_y -= val * vy;
         }
 
-        evaluating.remove(&alias);
-        None
+        solved.insert(pivot_name, [rem_x / p_coeff, rem_y / p_coeff]);
     }
 
-    fn import_decls(&mut self, decls: Vec<(String, Expression)>) {
-        let alias_store = &mut self.alias_store;
-        let mut decl_map_mul = HashMap::new();
-
-        for (name, expr) in decls {
-            decl_map_mul
-                .entry(name.clone())
-                .and_modify(|v: &mut HashSet<Expression>| {
-                    v.insert(expr.clone());
-                })
-                .or_insert(HashSet::from([expr.clone()]));
-        }
-
-        loop {
-            let mut has_changed = false;
-
-            for (k, vs) in decl_map_mul.iter() {
-                let checkable = vs
-                    .iter()
-                    .filter(|v| matches!(v, Expression::Between(_, _) | Expression::From(_, _)))
-                    .collect::<Vec<_>>();
-
-                for expa in 0..checkable.len() {
-                    for expb in 1..checkable.len() {
-                        let expa = checkable[expa];
-                        let expb = checkable[expb];
-
-                        if let (Expression::Between(a1, b1), Expression::Between(a2, b2)) =
-                            (expa, expb)
-                        {
-                            if alias_store.is_alias(a1, a2) {
-                                has_changed |= alias_store.add(b1.clone(), b2.clone());
-                            }
-                            if alias_store.is_alias(a1, b2) {
-                                has_changed |= alias_store.add(b1.clone(), a2.clone());
-                            }
-                            if alias_store.is_alias(b1, a2) {
-                                has_changed |= alias_store.add(a1.clone(), b2.clone());
-                            }
-                            if alias_store.is_alias(b1, b2) {
-                                has_changed |= alias_store.add(a1.clone(), a2.clone());
-                            }
-                        }
-
-                        if let (Expression::From(o1, d1), Expression::From(o2, d2)) = (expa, expb)
-                            && o1 == o2
-                        {
-                            has_changed |= alias_store.add(d1.clone(), d2.clone());
-                        }
-                    }
-                }
-
-                for exp in checkable {
-                    if let Expression::Between(a, b) = exp
-                        && alias_store.is_alias(a, b)
-                    {
-                        has_changed |= alias_store.add(k.clone(), a.clone());
-                    }
-                }
-            }
-
-            let decl_between_and_froms = decl_map_mul.clone().into_iter().collect::<Vec<_>>();
-
-            // cross check between decl_map_mul
-            for decla in 0..decl_between_and_froms.len() {
-                for declb in decla + 1..decl_between_and_froms.len() {
-                    let (namea, expra) = &decl_between_and_froms[decla];
-                    let (nameb, exprb) = &decl_between_and_froms[declb];
-
-                    // check if at least one expra matches exprb
-
-                    let mut found = false;
-                    for ea in expra
-                        .iter()
-                        .filter(|e| matches!(e, Expression::Between(_, _) | Expression::From(_, _)))
-                    {
-                        if found {
-                            break;
-                        }
-                        for eb in exprb.iter().filter(|e| {
-                            matches!(e, Expression::Between(_, _) | Expression::From(_, _))
-                        }) {
-                            if found {
-                                break;
-                            }
-                            match (ea, eb) {
-                                (Expression::Between(a1, b1), Expression::Between(a2, b2)) => {
-                                    if alias_store.is_alias(a1, a2) && alias_store.is_alias(b1, b2)
-                                        || alias_store.is_alias(a1, b2)
-                                            && alias_store.is_alias(b1, a2)
-                                    {
-                                        found = true;
-                                    }
-                                }
-                                (Expression::From(o1, d1), Expression::From(o2, d2))
-                                    if o1 == o2 && alias_store.is_alias(d1, d2) =>
-                                {
-                                    found = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    if found {
-                        alias_store.add(namea.clone(), nameb.clone());
-                        has_changed = true;
-                    }
-                }
-            }
-
-            // merge items with the same alias
-            for (id, entries) in &alias_store.sets {
-                let merged = entries
-                    .iter()
-                    .filter_map(|e| decl_map_mul.remove(e))
-                    .flatten()
-                    .collect::<HashSet<_>>();
-
-                decl_map_mul
-                    .entry(id.to_string())
-                    .and_modify(|v| v.extend(merged.clone()))
-                    .or_insert(merged);
-            }
-
-            // replace aliases in decl_map_mul
-            for vs in decl_map_mul.values_mut() {
-                *vs = vs
-                    .iter()
-                    .map(|v| match v {
-                        Expression::At(coords) => Expression::At(*coords),
-                        Expression::Between(a, b) => {
-                            let a = alias_store.alias_or_self(a).to_owned();
-                            let b = alias_store.alias_or_self(b).to_owned();
-                            Expression::Between(a, b)
-                        }
-                        Expression::From(offset, dep) => {
-                            let dep = alias_store.alias_or_self(dep).to_owned();
-                            Expression::From(*offset, dep)
-                        }
-                        Expression::SameDistanceFrom(a, b) => {
-                            let a = alias_store.alias_or_self(a).to_owned();
-                            let b = alias_store.alias_or_self(b).to_owned();
-                            Expression::SameDistanceFrom(a, b)
-                        }
-                    })
-                    .collect();
-            }
-
-            if !has_changed {
-                break;
-            }
-        }
-
-        let decl_map_mul_entries = decl_map_mul.clone().into_iter().collect::<Vec<_>>();
-
-        for (name, expr) in decl_map_mul_entries.iter().take(decl_map_mul.len()) {
-            for v in expr {
-                match v {
-                    Expression::Between(a, b) => {
-                        for [ab, ba] in [[a, b], [b, a]] {
-                            let expr = Expression::SameDistanceFrom(ba.clone(), name.clone());
-
-                            decl_map_mul
-                                .entry(ab.clone())
-                                .and_modify(|v: &mut HashSet<Expression>| {
-                                    v.insert(expr.clone());
-                                })
-                                .or_insert(HashSet::from([expr.clone()]));
-                        }
-                    }
-                    Expression::From(coord, dep) => {
-                        let expr = Expression::From([-coord[0], -coord[1]], name.clone());
-
-                        decl_map_mul
-                            .entry(dep.clone())
-                            .and_modify(|v| {
-                                v.insert(expr.clone());
-                            })
-                            .or_insert(HashSet::from([expr.clone()]));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let decl_map = &mut self.decls;
-
-        let mut decl_map_vec = decl_map_mul.clone().into_iter().collect::<VecDeque<_>>();
-
-        loop {
-            let mut has_changed = false;
-            let pending = decl_map_vec.len();
-
-            for _ in 0..pending {
-                let (k, vs) = decl_map_vec.pop_front().unwrap();
-
-                for v in vs.iter() {
-                    let defined = match v {
-                        Expression::At(_) => true,
-                        Expression::Between(a, b) => {
-                            decl_map.contains_key(a) && decl_map.contains_key(b)
-                        }
-                        Expression::From(_, dep) => decl_map.contains_key(dep),
-                        SameDistanceFrom(a, b) => {
-                            decl_map.contains_key(a) && decl_map.contains_key(b)
-                        }
-                    };
-                    if defined {
-                        has_changed = true;
-                        decl_map.insert(k.clone(), v.clone());
-                        break;
-                    }
-                }
-
-                if !decl_map.contains_key(&k) {
-                    decl_map_vec.push_back((k, vs));
-                }
-            }
-
-            if !has_changed {
-                break;
-            }
-        }
-
-        println!("{:?}", decl_map_vec);
-    }
+    solved
 }
 
 fn main() {
@@ -437,12 +210,13 @@ fn main() {
 
     let decls: Vec<_> = input.lines().map(parse_declaration).collect();
 
-    let mut env = Environment::new();
-    env.import_decls(decls);
+    let mat = create_matrix(&decls);
 
-    let shovel_val = env.evaluate("SHOVEL").unwrap();
-    println!("Part 1: {},{}", shovel_val[0], shovel_val[1]);
+    let solved = solve(mat);
 
-    let x_val = env.evaluate("X").unwrap();
-    println!("Part 2: {},{}", x_val[0], x_val[1]);
+    let shovel = solved.get("SHOVEL").unwrap();
+    let x = solved.get("X").unwrap();
+
+    println!("Part 1: {},{}", shovel[0], shovel[1]);
+    println!("Part 2: {},{}", x[0], x[1]);
 }
