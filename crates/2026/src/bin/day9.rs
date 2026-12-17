@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 
 static PV: u8 = 0b00000001;
 static PH: u8 = 0b00000010;
@@ -16,6 +16,15 @@ static ALL_NON_OBSTRUCTED: u8 = PV | PH | PF | P7 | PL | PJ;
 
 fn is_onehot(b: u8) -> bool {
     b != 0 && (b & (b - 1)) == 0
+}
+
+fn num_choices(b: u8) -> usize {
+    b.count_ones() as usize
+}
+
+fn next_choice(b: u8, prev: u8) -> u8 {
+    let masked_b = b & !prev;
+    masked_b & (!masked_b + 1)
 }
 
 fn to_u8(c: char) -> u8 {
@@ -46,13 +55,17 @@ fn from_u8(b: &u8) -> char {
     }
 }
 
-fn dir_to_u8(d: (i32, i32)) -> u8 {
-    match d {
-        (0, 1) => RIGHT,
-        (0, -1) => LEFT,
-        (1, 0) => DOWN,
-        (-1, 0) => UP,
-        _ => 0,
+fn inverse_dir(d: u8) -> u8 {
+    if d == RIGHT {
+        LEFT
+    } else if d == LEFT {
+        RIGHT
+    } else if d == UP {
+        DOWN
+    } else if d == DOWN {
+        UP
+    } else {
+        0
     }
 }
 
@@ -75,277 +88,225 @@ fn base_cost(b: &u8) -> usize {
     }
 }
 
-fn get_neighbors_with_accept_and_forward_dir(
-    grid: &[Vec<u8>],
-    r: usize,
-    c: usize,
-    incoming_dir: u8,
-    visited: &[Vec<bool>],
-) -> Vec<(usize, usize, u8, u8)> {
-    [
-        (r.wrapping_sub(1), c, DOWN, UP),
-        (r + 1, c, UP, DOWN),
-        (r, c.wrapping_sub(1), RIGHT, LEFT),
-        (r, c + 1, LEFT, RIGHT),
-    ]
-    .iter()
-    .filter(|&&(nr, nc, must_accept, forward_dir)| {
-        nr < grid.len()
-            && nc < grid[0].len()
-            && (!visited[nr][nc] || (nr, nc) == (0, 0))
-            && grid[nr][nc] & must_accept != 0
-            && grid[r][c] & incoming_dir & forward_dir != 0
-    })
-    .copied()
-    .collect()
+fn parse_grid(s: &str) -> Vec<Vec<u8>> {
+    let grid: Vec<Vec<u8>> = s.lines().map(|l| l.chars().map(to_u8).collect()).collect();
+    grid
 }
 
-struct Grid {
-    grid: Vec<Vec<u8>>,
-    nrow: usize,
-    ncol: usize,
-    unobstructed_size: usize,
-}
-
-impl std::fmt::Debug for Grid {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        for row in &self.grid {
-            for &b in row {
-                write!(f, "{}", from_u8(&b))?;
-            }
-            writeln!(f)?;
+fn calc(grid: &[Vec<u8>]) -> usize {
+    let mut total = 0;
+    for (r, row) in grid.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            total += base_cost(cell) * (1 + 1000 * c + r);
         }
-        Ok(())
     }
+    total
 }
 
-fn first_pass(grid: &mut [Vec<u8>]) -> Result<HashMap<(usize, usize), u8>, ()> {
+fn first_pass(mut grid: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, ()> {
+    let mut undetermined_cells = grid
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.iter().enumerate().filter_map(move |(c, &cell)| {
+                if cell != 0 && !is_onehot(cell) {
+                    Some((r, c))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect::<VecDeque<_>>();
+
     let mut changed = true;
-
-    let mut undetermined = VecDeque::from_iter(grid.iter().enumerate().flat_map(|(r, row)| {
-        row.iter().enumerate().filter_map(
-            move |(c, &v)| {
-                if !is_onehot(v) { Some((r, c)) } else { None }
-            },
-        )
-    }));
-
-    let mut undo = HashMap::new();
 
     while changed {
         changed = false;
 
-        let committed_len = undetermined.len();
+        for _ in 0..undetermined_cells.len() {
+            let (r, c) = undetermined_cells.pop_front().unwrap();
 
-        for _ in 0..committed_len {
-            let (r, c) = undetermined.pop_front().unwrap();
             let old = grid[r][c];
-            if remove_blocked_path(grid, r, c) {
-                undo.entry((r, c)).or_insert(old);
-                changed = true;
+
+            let allowed = [
+                (r.wrapping_sub(1), c, UP),
+                (r + 1, c, DOWN),
+                (r, c.wrapping_sub(1), LEFT),
+                (r, c + 1, RIGHT),
+            ]
+            .into_iter()
+            .map(|(nr, nc, dir)| {
+                if nr >= grid.len() || nc >= grid[0].len() {
+                    return !dir;
+                }
+
+                let neighbor = grid[nr][nc];
+                let opposite = inverse_dir(dir);
+
+                if neighbor & opposite == 0 {
+                    !dir
+                } else if neighbor & !opposite == 0 {
+                    dir
+                } else {
+                    ALL_NON_OBSTRUCTED
+                }
+            })
+            .reduce(|a, b| a & b);
+
+            if let Some(a) = allowed {
+                grid[r][c] &= a;
+
+                if grid[r][c] == 0 {
+                    return Err(());
+                }
+
+                if old != grid[r][c] {
+                    changed = true;
+                }
             }
 
-            if enforce_path_pair(grid, r, c)? {
-                undo.entry((r, c)).or_insert(old);
-                changed = true;
+            if is_onehot(grid[r][c]) {
+                continue;
             }
 
-            if !is_onehot(grid[r][c]) {
-                undetermined.push_back((r, c));
+            undetermined_cells.push_back((r, c));
+        }
+    }
+
+    Ok(grid)
+}
+
+fn pick_next_candidate(grid: &[Vec<u8>]) -> Option<(usize, usize)> {
+    let mut best = None;
+    let mut min = u32::MAX;
+
+    for (r, row) in grid.iter().enumerate() {
+        for (c, &cell) in row.iter().enumerate() {
+            if cell != 0 && !is_onehot(cell) && cell.count_ones() < min {
+                min = cell.count_ones();
+                best = Some((r, c));
+
+                if min == 2 {
+                    break;
+                }
             }
         }
     }
 
-    Ok(undo)
+    best
 }
 
-fn get_neighbors(grid: &mut [Vec<u8>], r: usize, c: usize) -> [u8; 4] {
-    let top = if r > 0 { grid[r - 1][c] } else { 0 };
-    let left = if c > 0 { grid[r][c - 1] } else { 0 };
-    let right = if c + 1 < grid[0].len() {
-        grid[r][c + 1]
-    } else {
-        0
-    };
-    let bottom = if r + 1 < grid.len() {
-        grid[r + 1][c]
-    } else {
-        0
-    };
-    [top, right, bottom, left]
-}
+fn find_loop(grid: &[Vec<u8>], n: usize) -> bool {
+    let mut visited = vec![vec![false; grid[0].len()]; grid.len()];
 
-fn remove_blocked_path(grid: &mut [Vec<u8>], r: usize, c: usize) -> bool {
-    let [top, right, bottom, left] = get_neighbors(grid, r, c);
+    let determined = grid.iter().enumerate().flat_map(|(r, row)| {
+        row.iter().enumerate().filter_map(
+            move |(c, &cell)| {
+                if is_onehot(cell) { Some((r, c)) } else { None }
+            },
+        )
+    });
 
-    let original = grid[r][c];
-    if (top & DOWN) == 0 {
-        grid[r][c] &= !UP;
-    }
-    if (right & LEFT) == 0 {
-        grid[r][c] &= !RIGHT;
-    }
-    if (bottom & UP) == 0 {
-        grid[r][c] &= !DOWN;
-    }
-    if (left & RIGHT) == 0 {
-        grid[r][c] &= !LEFT;
-    }
-    original != grid[r][c]
-}
-
-fn enforce_path_pair(grid: &mut [Vec<u8>], r: usize, c: usize) -> Result<bool, ()> {
-    let [top, right, bottom, left] = get_neighbors(grid, r, c);
-
-    let original = grid[r][c];
-
-    if is_onehot(left) && left & RIGHT != 0 {
-        if is_onehot(top) && top & DOWN != 0 {
-            grid[r][c] &= PJ;
-        } else if is_onehot(bottom) && bottom & UP != 0 {
-            grid[r][c] &= P7;
-        } else if is_onehot(right) && right & LEFT != 0 {
-            grid[r][c] &= PH;
-        }
-    } else if is_onehot(top) && top & DOWN != 0 {
-        if is_onehot(bottom) && bottom & UP != 0 {
-            grid[r][c] &= PV;
-        } else if is_onehot(right) && right & LEFT != 0 {
-            grid[r][c] &= PL;
-        }
-    } else if is_onehot(bottom) && bottom & UP != 0 && is_onehot(right) && right & LEFT != 0 {
-        grid[r][c] &= PF;
-    }
-
-    if original != 0 && grid[r][c] == 0 {
-        Err(())
-    } else {
-        Ok(original != grid[r][c])
-    }
-}
-
-impl Grid {
-    fn from_str(s: &str) -> Self {
-        let grid: Vec<Vec<u8>> = s.lines().map(|l| l.chars().map(to_u8).collect()).collect();
-        let nrow = grid.len();
-        let ncol = grid[0].len();
-        Self {
-            unobstructed_size: grid
-                .iter()
-                .flat_map(|r| r.iter())
-                .filter(|&&b| b != PX)
-                .count(),
-            grid,
-            nrow,
-            ncol,
-        }
-    }
-
-    fn fill_cycle(&mut self) {
-        let start = (0, 0); // since top left is guaranteed to be F, we can mostly always start here. unless it's obstructed but mine is not.
-        let mut path = vec![start];
-        let mut visited = vec![vec![false; self.ncol]; self.nrow];
-        let mut overlay = self.grid.clone();
-        visited[0][0] = true;
-
-        let _ = self.fill_cycle_inner(
-            ALL_NON_OBSTRUCTED,
-            start,
-            &mut path,
-            &mut visited,
-            &mut overlay,
-        );
-
-        for window in path.windows(3) {
-            let [before, curr, after] = [window[0], window[1], window[2]];
-
-            // convert to i32 because im tired.
-            let (br, bc) = (before.0 as i32, before.1 as i32);
-            let (cr, cc) = (curr.0 as i32, curr.1 as i32);
-            let (ar, ac) = (after.0 as i32, after.1 as i32);
-
-            let incoming_dir = (br - cr, bc - cc);
-            let outgoing_dir = (ar - cr, ac - cc);
-
-            let incoming_dir = dir_to_u8(incoming_dir);
-            let outgoing_dir = dir_to_u8(outgoing_dir);
-
-            self.grid[cr as usize][cc as usize] = incoming_dir & outgoing_dir;
-        }
-    }
-
-    fn fill_cycle_inner(
-        &mut self,
-        incoming_dir: u8,
-        curr: (usize, usize),
-        path: &mut Vec<(usize, usize)>,
-        visited: &mut Vec<Vec<bool>>,
-        overlay: &mut Vec<Vec<u8>>,
-    ) -> Result<bool, ()> {
-        let (r, c) = curr;
-
-        if curr == (0, 0) && path.len() > 1 {
-            return Ok(path.len() == self.unobstructed_size + 1);
+    for (r, c) in determined {
+        if visited[r][c] {
+            continue;
         }
 
-        let neighbors =
-            get_neighbors_with_accept_and_forward_dir(overlay, r, c, incoming_dir, visited);
+        let mut stack = vec![(r, c)];
 
-        let backup = overlay[r][c];
+        visited[r][c] = true;
+        let mut size = 0;
+        let mut closed = true;
 
-        for &(nr, nc, must_accept, forward_dir) in &neighbors {
-            visited[nr][nc] = true;
-            path.push((nr, nc));
+        while let Some((r, c)) = stack.pop() {
+            size += 1;
 
-            overlay[r][c] = backup & incoming_dir & forward_dir;
-            let undo = first_pass(overlay);
+            let neighbors = [
+                (r.wrapping_sub(1), c, UP),
+                (r, c.wrapping_sub(1), LEFT),
+                (r.wrapping_add(1), c, DOWN),
+                (r, c.wrapping_add(1), RIGHT),
+            ]
+            .into_iter()
+            .filter(|&(nr, nc, dir)| {
+                nr < grid.len()
+                    && nc < grid[0].len()
+                    && is_onehot(grid[nr][nc])
+                    && grid[nr][nc] & inverse_dir(dir) != 0
+                    && grid[r][c] & dir != 0
+            });
 
-            if let Ok(_) = undo
-                && let Ok(success) =
-                    self.fill_cycle_inner(must_accept, (nr, nc), path, visited, overlay)
-                && success
-            {
-                return Ok(true);
+            if neighbors.clone().count() < 2 {
+                closed = false;
             }
 
-            path.pop();
-            visited[nr][nc] = false;
-
-            if let Ok(undo) = undo {
-                for ((ur, uc), val) in undo {
-                    overlay[ur][uc] = val;
+            for (nr, nc, _) in neighbors {
+                if !visited[nr][nc] {
+                    stack.push((nr, nc));
+                    visited[nr][nc] = true;
                 }
             }
         }
 
-        overlay[r][c] = backup;
-
-        Ok(false)
-    }
-
-    fn calc(&self) -> usize {
-        let mut total = 0;
-        for (r, row) in self.grid.iter().enumerate() {
-            for (c, cell) in row.iter().enumerate() {
-                total += base_cost(cell) * (1 + 1000 * c + r);
-            }
+        if closed && size < n {
+            return true;
         }
-        total
     }
+
+    false
+}
+
+fn fill_cycle(grid: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    // we pick undetermined cells
+    // pick one of its candidate randomly
+    // prune its children
+    // do first pass
+    // make sure there is no small loops
+    // repeat until solved
+
+    let grid_backup = grid.clone();
+    let n = grid.iter().flatten().filter(|&&c| c != 0).count();
+
+    let mut stack = vec![grid];
+
+    while let Some(grid_next) = stack.pop() {
+        let grid_next = first_pass(grid_next);
+        let contradiction_or_small_loop = match &grid_next {
+            Err(_) => true,
+            Ok(g) => find_loop(g, n),
+        };
+        if contradiction_or_small_loop {
+            continue;
+        }
+
+        let grid_next = grid_next.unwrap();
+
+        if let Some((r, c)) = pick_next_candidate(&grid_next) {
+            for pipe in [PV, PH, PF, P7, PL, PJ] {
+                if grid_next[r][c] & pipe != 0 {
+                    let mut branch = grid_next.clone();
+                    branch[r][c] = pipe;
+                    stack.push(branch);
+                }
+            }
+        } else {
+            return grid_next;
+        }
+    }
+
+    grid_backup
 }
 
 fn main() {
     let input = aoc::read_input_arg(2026, 9).expect("could not read input");
 
-    let mut grid = Grid::from_str(&input);
-    let _ = first_pass(&mut grid.grid);
-    // println!("{:?}", grid);
+    let grid = parse_grid(&input);
+    let grid = first_pass(grid).unwrap();
 
-    let score = grid.calc();
+    let score = calc(&grid);
     println!("Part 1: {}", score);
 
-    grid.fill_cycle();
+    let grid = fill_cycle(grid);
 
-    // println!("{:?}", grid);
-    println!("Part 2: {}", grid.calc());
+    println!("Part 2: {}", calc(&grid));
 }
