@@ -1,4 +1,4 @@
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 
 static PV: u8 = 0b00000001;
 static PH: u8 = 0b00000010;
@@ -18,15 +18,6 @@ fn is_onehot(b: u8) -> bool {
     b != 0 && (b & (b - 1)) == 0
 }
 
-fn num_choices(b: u8) -> usize {
-    b.count_ones() as usize
-}
-
-fn next_choice(b: u8, prev: u8) -> u8 {
-    let masked_b = b & !prev;
-    masked_b & (!masked_b + 1)
-}
-
 fn to_u8(c: char) -> u8 {
     match c {
         '|' => PV,
@@ -41,6 +32,7 @@ fn to_u8(c: char) -> u8 {
     }
 }
 
+#[allow(dead_code)]
 fn from_u8(b: &u8) -> char {
     match b {
         0b00000001 => '|',
