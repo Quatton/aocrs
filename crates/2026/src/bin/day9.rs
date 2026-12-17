@@ -188,8 +188,17 @@ fn pick_next_candidate(grid: &[Vec<u8>]) -> Option<(usize, usize)> {
     best
 }
 
-fn find_loop(grid: &[Vec<u8>], n: usize) -> bool {
+#[derive(Clone)]
+struct PipeComponents {
+    // Nonempty groups store their endpoints first and last; merged groups leave empty slots.
+    groups: Vec<Vec<(usize, usize)>>,
+    active: Vec<Vec<bool>>,
+    total: usize,
+}
+
+fn find_pipe_components(grid: &[Vec<u8>], n: usize) -> Option<PipeComponents> {
     let mut visited = vec![vec![false; grid[0].len()]; grid.len()];
+    let mut groups = Vec::new();
 
     let determined = grid.iter().enumerate().flat_map(|(r, row)| {
         row.iter().enumerate().filter_map(
@@ -207,11 +216,11 @@ fn find_loop(grid: &[Vec<u8>], n: usize) -> bool {
         let mut stack = vec![(r, c)];
 
         visited[r][c] = true;
-        let mut size = 0;
-        let mut closed = true;
+        let mut component = Vec::new();
+        let mut ends = Vec::new();
 
         while let Some((r, c)) = stack.pop() {
-            size += 1;
+            component.push((r, c));
 
             let neighbors = [
                 (r.wrapping_sub(1), c, UP),
@@ -229,7 +238,7 @@ fn find_loop(grid: &[Vec<u8>], n: usize) -> bool {
             });
 
             if neighbors.clone().count() < 2 {
-                closed = false;
+                ends.push((r, c));
             }
 
             for (nr, nc, _) in neighbors {
@@ -240,53 +249,197 @@ fn find_loop(grid: &[Vec<u8>], n: usize) -> bool {
             }
         }
 
-        if closed && size < n {
-            return true;
+        if ends.is_empty() {
+            if component.len() < n {
+                return None;
+            }
+        } else if component.len() > 1 {
+            let first = component.iter().position(|&p| p == ends[0]).unwrap();
+            component.swap(0, first);
+            let last = component.iter().position(|&p| p == ends[1]).unwrap();
+            let last_index = component.len() - 1;
+            component.swap(last_index, last);
         }
+        groups.push(component);
     }
 
-    false
+    Some(PipeComponents {
+        groups,
+        active: visited,
+        total: n,
+    })
 }
 
-fn fill_cycle(grid: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    // we pick undetermined cells
-    // pick one of its candidate randomly
-    // prune its children
-    // do first pass
-    // make sure there is no small loops
-    // repeat until solved
-
-    let grid_backup = grid.clone();
-    let n = grid.iter().flatten().filter(|&&c| c != 0).count();
-
-    let mut stack = vec![grid];
-
-    while let Some(grid_next) = stack.pop() {
-        let grid_next = first_pass(grid_next);
-        let contradiction_or_small_loop = match &grid_next {
-            Err(_) => true,
-            Ok(g) => find_loop(g, n),
-        };
-        if contradiction_or_small_loop {
+fn append_loop(grid: &[Vec<u8>], components: &mut PipeComponents, (r, c): (usize, usize)) -> bool {
+    let mut joined = Vec::new();
+    for (nr, nc, dir) in [
+        (r.wrapping_sub(1), c, UP),
+        (r + 1, c, DOWN),
+        (r, c.wrapping_sub(1), LEFT),
+        (r, c + 1, RIGHT),
+    ] {
+        if nr >= grid.len()
+            || nc >= grid[0].len()
+            || !components.active[nr][nc]
+            || grid[r][c] & dir == 0
+            || grid[nr][nc] & inverse_dir(dir) == 0
+        {
             continue;
         }
 
-        let grid_next = grid_next.unwrap();
+        let neighbor = (nr, nc);
+        let group = components
+            .groups
+            .iter()
+            .position(|group| group.first() == Some(&neighbor) || group.last() == Some(&neighbor))
+            .expect("connected pipe must be a component endpoint");
+        joined.push((group, neighbor));
+    }
 
-        if let Some((r, c)) = pick_next_candidate(&grid_next) {
+    match joined.as_slice() {
+        [] => components.groups.push(vec![(r, c)]),
+        [(index, neighbor)] => {
+            let group = &mut components.groups[*index];
+            if group.last() != Some(neighbor) {
+                group.reverse();
+            }
+            group.push((r, c));
+        }
+        [(a, _), (b, _)] if a == b => {
+            let group = &mut components.groups[*a];
+            if group.len() + 1 != components.total {
+                return false;
+            }
+            group.push((r, c));
+        }
+        [(a, left), (b, right)] => {
+            let mut first = std::mem::take(&mut components.groups[*a]);
+            let mut second = std::mem::take(&mut components.groups[*b]);
+            if first.last() != Some(left) {
+                first.reverse();
+            }
+            if second.first() != Some(right) {
+                second.reverse();
+            }
+            first.push((r, c));
+            first.extend(second);
+            components.groups[*a] = first;
+        }
+        _ => unreachable!("a pipe has exactly two openings"),
+    }
+
+    components.active[r][c] = true;
+    true
+}
+
+fn propagate(
+    grid: &mut [Vec<u8>],
+    mut pending: VecDeque<(usize, usize)>,
+) -> Result<Vec<(usize, usize)>, ()> {
+    let mut determined = Vec::new();
+    while let Some((r, c)) = pending.pop_front() {
+        let old = grid[r][c];
+        if old == PX {
+            continue;
+        }
+        let mut candidates = old;
+        for (nr, nc, dir) in [
+            (r.wrapping_sub(1), c, UP),
+            (r + 1, c, DOWN),
+            (r, c.wrapping_sub(1), LEFT),
+            (r, c + 1, RIGHT),
+        ] {
+            let neighbor = if nr < grid.len() && nc < grid[0].len() {
+                grid[nr][nc]
+            } else {
+                PX
+            };
+            let opposite = inverse_dir(dir);
+            if neighbor & opposite == 0 {
+                candidates &= !dir;
+            } else if neighbor & !opposite == 0 {
+                candidates &= dir;
+            }
+        }
+
+        if candidates != old {
+            if candidates == PX {
+                return Err(());
+            }
+            grid[r][c] = candidates;
+            if !is_onehot(old) && is_onehot(candidates) {
+                determined.push((r, c));
+            }
+            for (nr, nc) in [
+                (r.wrapping_sub(1), c),
+                (r + 1, c),
+                (r, c.wrapping_sub(1)),
+                (r, c + 1),
+            ] {
+                if nr < grid.len() && nc < grid[0].len() && grid[nr][nc] != PX {
+                    pending.push_back((nr, nc));
+                }
+            }
+        }
+    }
+    Ok(determined)
+}
+
+fn fill_cycle(mut grid: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let n = grid.iter().flatten().filter(|&&c| c != PX).count();
+
+    if n == 0 {
+        return None;
+    }
+
+    let pending = grid
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.iter()
+                .enumerate()
+                .filter_map(move |(c, &cell)| (cell != PX).then_some((r, c)))
+        })
+        .collect();
+
+    propagate(&mut grid, pending).ok()?;
+    let components = find_pipe_components(&grid, n)?;
+    let mut stack = vec![(grid, components)];
+
+    while let Some((grid, components)) = stack.pop() {
+        if let Some((r, c)) = pick_next_candidate(&grid) {
             for pipe in [PV, PH, PF, P7, PL, PJ] {
-                if grid_next[r][c] & pipe != 0 {
-                    let mut branch = grid_next.clone();
+                if grid[r][c] & pipe != 0 {
+                    let mut branch = grid.clone();
                     branch[r][c] = pipe;
-                    stack.push(branch);
+                    let pending = VecDeque::from_iter(
+                        [
+                            (r, c),
+                            (r.wrapping_sub(1), c),
+                            (r + 1, c),
+                            (r, c.wrapping_sub(1)),
+                            (r, c + 1),
+                        ]
+                        .into_iter()
+                        .filter(|&(nr, nc)| nr < branch.len() && nc < branch[0].len()),
+                    );
+                    if let Ok(determined) = propagate(&mut branch, pending) {
+                        let mut next_components = components.clone();
+                        if std::iter::once((r, c))
+                            .chain(determined)
+                            .all(|pos| append_loop(&branch, &mut next_components, pos))
+                        {
+                            stack.push((branch, next_components));
+                        }
+                    }
                 }
             }
         } else {
-            return grid_next;
+            return Some(grid);
         }
     }
 
-    grid_backup
+    None
 }
 
 fn main() {
@@ -298,7 +451,7 @@ fn main() {
     let score = calc(&grid);
     println!("Part 1: {}", score);
 
-    let grid = fill_cycle(grid);
+    let grid = fill_cycle(grid).expect("no valid cycle found");
 
     println!("Part 2: {}", calc(&grid));
 }
